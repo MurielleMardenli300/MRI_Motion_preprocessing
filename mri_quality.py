@@ -31,6 +31,14 @@ structures only: the body outline (air/skin edge) is excluded.
   tissue_cnr            contrast between the two main tissue classes / noise.     higher = clearer
   cjv                   overlap of those two classes' intensities.                 lower = clearer
   snr                   mean body signal / noise (context: drives most of the above)
+  psnr_db               peak signal-to-noise ratio in dB, no reference needed:
+                        20*log10(peak body signal / noise sigma), peak = 99th
+                        percentile of the body (robust to single bright pixels).  higher = better
+                        Classical PSNR compares each image with a reference
+                        version of the SAME image. The folders here are different
+                        sequences with no image-to-image correspondence, so the
+                        noise is estimated within each image instead. Like SNR,
+                        it measures noise, not structure clarity.
 
 Noise sigma is estimated inside the body (Immerkaer's method), so blanked
 backgrounds or parallel imaging do not break it.
@@ -41,9 +49,16 @@ Outputs (in --out_dir)
   which folder is clearer), boxplots.png, clarity_examples.png (a typical image
   of each folder with its visible edges highlighted).
 
-For a fair comparison: same sequence parameters, similar anatomy/slice
-positions; use --group_by parent (one folder per subject) so that slices of
-one subject are not counted as independent.
+The two folders are compared as INDEPENDENT groups (unpaired statistics:
+Mann-Whitney U, Cliff's delta): the average of one folder against the
+average of the other. No correspondence between the images, their number or
+their file names in the two folders is needed or assumed.
+
+For a fair comparison: similar anatomy/slice positions; use --group_by parent
+(one folder per subject) so that slices of one subject are not counted as
+independent. When the folders are different sequences, part of any difference
+comes from the sequence itself (contrast, resolution, timing), not only from
+the hardware.
 """
 
 from __future__ import annotations
@@ -64,8 +79,10 @@ HIGHER_IS_BETTER = {
     "tissue_cnr": True,
     "cjv": False,
     "snr": True,
+    "psnr_db": True,
 }
 METRICS = list(HIGHER_IS_BETTER)
+CONTEXT_METRICS = {"snr", "psnr_db"}     # noise level itself, not counted as clarity
 
 SMOOTH_PX = 1.0          # pre-smoothing for edge detection
 PROFILE_HALF_PX = 6.0    # edge profiles sampled over +-6 px
@@ -197,6 +214,8 @@ def clarity_metrics(img: np.ndarray, spacing_2d, rng=None) -> dict | None:
         return None
     body = img[fg]
     out = {"noise_sigma": sigma, "snr": float(body.mean() / sigma)}
+    peak = float(np.percentile(body, 99))
+    out["psnr_db"] = float(20.0 * np.log10(peak / sigma)) if peak > 0 else float("nan")
 
     # ---- noise reference: same filters applied to pure noise of this sigma -------
     noise = rng.normal(0.0, sigma, img.shape).astype(np.float32)
@@ -345,7 +364,7 @@ def main():
     comparison = []
     if len(names) >= 2:
         ref, other = names[0], names[1]
-        print(f"\n{other} vs {ref}")
+        print(f"\n{other} vs {ref}  (independent groups: folder averages compared, no image pairing)")
         print(f"  {'metric':22s} {'difference':>11s} {'p (MWU)':>9s} {'Cliff d':>8s}  clearer in")
         tally = defaultdict(int)
         for m in METRICS:
@@ -357,14 +376,14 @@ def main():
             d = cliffs_delta(b, a)
             b_better = (b.mean() > a.mean()) == HIGHER_IS_BETTER[m]
             winner = (other if b_better else ref) if p < 0.05 else "no clear difference"
-            if m != "snr":
+            if m not in CONTEXT_METRICS:
                 tally[winner] += 1
             comparison.append({"reference": ref, "other": other, "metric": m,
                                "mean_reference": a.mean(), "mean_other": b.mean(),
                                "difference_pct": diff, "p_mannwhitney": p,
                                "cliffs_delta": d, "clearer_in": winner})
             print(f"  {m:22s} {diff:+10.1f}% {p:9.3g} {d:+8.2f}  {winner}")
-        print("\n  clarity metrics favouring each folder (p < 0.05, SNR excluded): "
+        print("\n  clarity metrics favouring each folder (p < 0.05, SNR/PSNR excluded): "
               + ", ".join(f"{k}: {v}" for k, v in tally.items()))
         with open(os.path.join(args.out_dir, "comparison.csv"), "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(comparison[0]))
@@ -377,14 +396,16 @@ def main():
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
 
-        fig, axes = plt.subplots(2, 3, figsize=(13, 7))
+        n_rows = int(np.ceil(len(METRICS) / 3))
+        fig, axes = plt.subplots(n_rows, 3, figsize=(13, 3.5 * n_rows))
         for ax, m in zip(axes.ravel(), METRICS):
             data = [values(rows, n, m, args.group_by) for n in names]
             try:
                 ax.boxplot(data, tick_labels=names)
             except TypeError:
                 ax.boxplot(data, labels=names)
-            ax.set_title(f"{m} ({'higher' if HIGHER_IS_BETTER[m] else 'lower'} = clearer)", fontsize=9)
+            ax.set_title(f"{m} ({'higher' if HIGHER_IS_BETTER[m] else 'lower'} = "
+                         f"{'better' if m in CONTEXT_METRICS else 'clearer'})", fontsize=9)
         for ax in axes.ravel()[len(METRICS):]:
             ax.axis("off")
         fig.tight_layout()
@@ -407,7 +428,8 @@ def main():
             ax.imshow(overlay, interpolation="nearest")
             ax.set_title(f"{n}: {os.path.basename(image_id)}\n"
                          f"edge CNR {m.get('edge_cnr', np.nan):.1f} | visible edges "
-                         f"{m.get('visible_edge_density', np.nan):.1f} mm/cm2 | SNR {m['snr']:.1f}",
+                         f"{m.get('visible_edge_density', np.nan):.1f} mm/cm2 | SNR {m['snr']:.1f} | "
+                         f"PSNR {m.get('psnr_db', np.nan):.1f} dB",
                          fontsize=10)
             ax.axis("off")
         fig.suptitle("Typical image per folder (median edge CNR); red = edges distinguishable from noise")

@@ -1,25 +1,38 @@
 """
-Step 1 - chronological slot table for a dynamic 2-D sagittal bSSFP series with
-interleaved 2-D navigator frames.
+Step 1 - chronological table for dynamic 2-D MRI series. Two layouts:
 
-python order_slices.py --mri_dir "/path/to/all_1188_files" --out slots.csv
+A) "navigator": 2-D sagittal bSSFP slices sweeping N positions, each slot with
+   an interleaved 2-D navigator frame (two TriggerTime groups).
+B) "planes": a few FIXED planes imaged in alternation, without navigator
+   (e.g. interleaved sagittal + coronal bSSFP crossing mid-liver). Every image
+   has its own acquisition time.
 
-What it works out from the files themselves
+python order_slices.py --mri_dir "/path/to/series" --out slots.csv            # auto-detect
+python order_slices.py --mri_dir "/path/to/series" --out slots.csv --mode planes
+
+Layout A (navigator), worked out from the files themselves
   1. sweeps   : distinct AcquisitionTime values (start of each sweep)
   2. positions: distinct SliceLocation values, indexed in space (0..N-1)
   3. slots    : (sweep, position) -> one image per TriggerTime group (2 groups)
-  4. roles    : which TriggerTime group is the NAVIGATOR. Decided from image
-                content: navigator frames at one fixed plane look alike across
-                positions, data slices do not. Also reports whether the
-                navigator really is at a fixed plane (needed for the simplest,
-                most accurate state; otherwise reconstruct_4d.py falls back to
-                a per-position head-feet shift).
-  5. order    : order in which positions are acquired within a sweep
-                (sequential / interleaved even-first / interleaved odd-first),
-                chosen as the order that makes the navigator breathing signal
-                smoothest in time. Forward vs backward cannot be told apart
-                this way; use --reverse if needed.
-Outputs slots.csv (chronological) and slots.json (summary, read by step 2).
+  4. roles    : which TriggerTime group is the NAVIGATOR, from image content
+  5. order    : within-sweep acquisition order giving the smoothest navigator
+                breathing signal (use --reverse for the opposite direction)
+  -> slots.csv + slots.json, input of reconstruct_4d.py
+
+Layout B (fixed planes)
+  1. planes   : images grouped by orientation (sagittal / coronal / axial, from
+                ImageOrientationPatient) and position
+  2. time     : every image is placed on one clock (AcquisitionTime); the file
+                numbering is NOT the time order (it is plane by plane)
+  3. slots    : for two planes, slot k = k-th image of the first plane + the
+                image of the other plane nearest in time
+  4. check    : head-feet motion of the anatomy in each plane over time; both
+                planes see the same breathing, so their curves must agree
+                (high correlation = correct time order and pairing)
+  -> slots.csv (one row per slot), images.csv (every image in time order),
+     slots.json. Two fixed planes do not cover a volume, so there is no 3-D
+     reconstruction step for this layout: the result is a synchronised
+     sagittal + coronal movie.
 """
 
 from __future__ import annotations
@@ -33,6 +46,7 @@ import numpy as np
 
 from utils import (
     acquisition_orders,
+    block_downsample,
     dicom_time_to_s,
     fixed_navigator_state,
     lag1_autocorr,
@@ -40,15 +54,48 @@ from utils import (
     position_dependence,
     same_vs_cross_position_ncc,
     shift_navigator_state,
+    vertical_shift,
     zflat,
 )
 
 
+# =============================================================================
+# Layout detection
+# =============================================================================
+PLANE_NAMES = {0: "sagittal", 1: "coronal", 2: "axial"}
+
+
+def plane_label(iop) -> str:
+    """Orientation from ImageOrientationPatient: the axis the normal points along."""
+    iop = np.asarray(iop, dtype=float)
+    normal = np.cross(iop[:3], iop[3:])
+    return PLANE_NAMES[int(np.argmax(np.abs(normal)))]
+
+
+def plane_key(r) -> tuple:
+    return plane_label(r["iop"]), round(float(r["slice_location"]), 1)
+
+
+def detect_mode(records: dict) -> str:
+    """'planes' when there are only a few fixed planes and (almost) every image
+    has its own acquisition time; otherwise the navigator sweep layout."""
+    n = len(records)
+    groups = {plane_key(r) for r in records.values()}
+    n_times = len({r["acq_time"] for r in records.values()})
+    if len(groups) <= 4 and n_times > 0.5 * n:
+        return "planes"
+    return "navigator"
+
+
+# =============================================================================
+# Layout A: navigator sweep (unchanged)
+# =============================================================================
 def build_slots(records: dict[int, dict]):
     """Group images into (sweep, position) slots; validate the layout."""
     triggers = sorted({r["trigger"] for r in records.values()})
     if len(triggers) != 2:
-        raise SystemExit(f"Expected 2 TriggerTime values (navigator + data), found {triggers}.")
+        raise SystemExit(f"Expected 2 TriggerTime values (navigator + data), found {triggers}. "
+                         "If this is a fixed-plane series without navigator, use --mode planes.")
 
     sweeps = sorted({r["acq_time"] for r in records.values()}, key=dicom_time_to_s)
     sweep_idx = {t: i for i, t in enumerate(sweeps)}
@@ -79,11 +126,7 @@ def build_slots(records: dict[int, dict]):
 
 
 def detect_roles(slots, triggers, factor: int):
-    """Navigator = trigger group whose main variation is NOT the slice position.
-
-    position_dependence: share of the images' first principal component
-    explained by position (~0: fixed-plane navigator, ~1: follows the sweep).
-    """
+    """Navigator = trigger group whose main variation is NOT the slice position."""
     keys = sorted(slots)
     positions = np.array([k[1] for k in keys])
     stats = {}
@@ -113,24 +156,7 @@ def order_test(slots, nav_trigger, n_sweeps, n_pos, fixed: bool, factor: int):
     return scores
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--mri_dir", required=True)
-    ap.add_argument("--out", default="slots.csv")
-    ap.add_argument("--nav_trigger", type=float, default=None,
-                    help="Force the navigator TriggerTime instead of detecting it")
-    ap.add_argument("--order", default="auto",
-                    choices=["auto", *acquisition_orders(3).keys()],
-                    help="Within-sweep acquisition order (auto = smoothest navigator signal)")
-    ap.add_argument("--reverse", action="store_true",
-                    help="Positions are swept in the opposite spatial direction")
-    ap.add_argument("--fixed_threshold", type=float, default=0.3,
-                    help="position dependence below which the navigator counts as a fixed plane")
-    ap.add_argument("--downsample", type=int, default=4)
-    args = ap.parse_args()
-
-    records = read_folder(args.mri_dir, with_pixels=True)
-    print(f"{len(records)} images read")
+def run_navigator(records, args):
     slots, triggers, sweeps, locs = build_slots(records)
     n_sweeps, n_pos = len(sweeps), len(locs)
 
@@ -142,7 +168,6 @@ def main():
     gaps = np.abs(np.diff(locs))
     print(f"slice spacing {np.median(gaps):.2f} mm, from {locs[0]} to {locs[-1]}")
 
-    # ---- roles ---------------------------------------------------------------
     nav, stats = detect_roles(slots, triggers, args.downsample)
     for trig in triggers:
         s = stats[trig]
@@ -162,7 +187,6 @@ def main():
         print("  (both groups follow the sweep, so which one is the navigator cannot be told "
               "from content; force it with --nav_trigger if you know)")
 
-    # ---- acquisition order -------------------------------------------------------
     scores = order_test(slots, nav, n_sweeps, n_pos, fixed, args.downsample)
     print("acquisition order test (lag-1 autocorrelation of the navigator state):")
     for name, v in scores.items():
@@ -175,7 +199,6 @@ def main():
     print(f"using order: {order_name}{' (reversed)' if args.reverse else ''}")
     acq_rank = {p: i for i, p in enumerate(order)}
 
-    # ---- chronological table -----------------------------------------------------
     t0 = starts[0]
     rows = []
     for (sweep, pos), images in slots.items():
@@ -196,22 +219,191 @@ def main():
             "data_time_s": round(slot_start + data / 1000.0, 3),
         })
     rows.sort(key=lambda r: r["slot_idx"])
-    with open(args.out, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
-
     summary = {
+        "mode": "navigator",
         "n_sweeps": n_sweeps, "n_positions": n_pos,
         "sweep_duration_s": sweep_dur, "slot_duration_s": slot_dur,
         "nav_trigger_ms": nav, "data_trigger_ms": data,
         "navigator_fixed": bool(fixed), "role_stats": {str(k): v for k, v in stats.items()},
         "order": order_name, "reversed": bool(args.reverse), "order_scores": scores,
     }
-    json_path = args.out.rsplit(".", 1)[0] + ".json"
-    with open(json_path, "w") as f:
+    return rows, summary, None
+
+
+# =============================================================================
+# Layout B: fixed planes (e.g. interleaved sagittal + coronal)
+# =============================================================================
+def superior_shift_mm(imgs: np.ndarray, iop, pixel_spacing, factor: int, max_shift_px: int):
+    """Head-feet motion of the moving anatomy in one fixed plane over time.
+
+    Each image is compared with the plane's median image (weighted towards
+    pixels that change over time: liver / diaphragm). Returned in mm towards
+    the HEAD (positive = exhale side), using the image's column direction.
+    """
+    iop = np.asarray(iop, dtype=float)
+    col_dir = iop[3:]                                   # patient direction of increasing row
+    small = np.stack([block_downsample(i, factor) for i in imgs])
+    ref = np.median(small, axis=0)
+    weight = small.std(axis=0)
+    weight = weight / (weight.max() + 1e-8)
+    max_shift = max(1, int(round(max_shift_px / factor)))
+    shifts_px = np.array([vertical_shift(s, ref, weight, max_shift) for s in small]) * factor
+    # content moved +1 row = moved by col_dir * row spacing; LPS z points to the head
+    return shifts_px * float(pixel_spacing[0]) * float(col_dir[2])
+
+
+def run_planes(records, args):
+    times = {n: dicom_time_to_s(r["acq_time"]) for n, r in records.items()}
+    groups = defaultdict(list)
+    for n, r in records.items():
+        groups[plane_key(r)].append(n)
+    if len(groups) < 1:
+        raise SystemExit("No images.")
+
+    planes = []
+    for key, nums in groups.items():
+        nums.sort(key=lambda n: times[n])
+        t = np.array([times[n] for n in nums])
+        planes.append({"key": key, "label": key[0], "location": key[1], "nums": nums, "t": t})
+    planes.sort(key=lambda p: p["t"][0])               # first-acquired plane first
+    t0 = min(p["t"][0] for p in planes)
+
+    # unique column names even if two planes share an orientation
+    seen = defaultdict(int)
+    for p in planes:
+        seen[p["label"]] += 1
+        p["name"] = p["label"] if seen[p["label"]] == 1 else f"{p['label']}{seen[p['label']]}"
+
+    print(f"layout: {len(planes)} fixed plane(s), no navigator")
+    for p in planes:
+        dt = np.diff(p["t"])
+        r0 = records[p["nums"][0]]
+        print(f"  {p['name']:10s} location {p['location']:8.2f} mm | {len(p['nums'])} images | "
+              f"every {np.median(dt):.3f} s | {p['t'][-1] - p['t'][0]:.1f} s | "
+              f"files {r0['file']} ... {records[p['nums'][-1]]['file']}")
+        if (dt <= 0).any():
+            print(f"    WARNING: {(dt <= 0).sum()} repeated/non-increasing acquisition times")
+    all_t = np.sort(np.concatenate([p["t"] for p in planes]))
+    print(f"all planes together: one image every {np.median(np.diff(all_t)):.3f} s")
+
+    # ---- breathing check per plane ------------------------------------------------
+    for p in planes:
+        r0 = records[p["nums"][0]]
+        imgs = np.stack([records[n]["img"] for n in p["nums"]])
+        p["sup_mm"] = superior_shift_mm(imgs, r0["iop"], r0["pixel_spacing"],
+                                        args.downsample, args.max_shift_px)
+        in_file_order = np.array([p["sup_mm"][p["nums"].index(n)] for n in sorted(p["nums"])])
+        print(f"  {p['name']:10s} head-feet motion: range {np.ptp(p['sup_mm']):.1f} mm | "
+              f"smoothness (lag-1 autocorr) in time order {lag1_autocorr(p['sup_mm']):+.2f}, "
+              f"in file order {lag1_autocorr(in_file_order):+.2f}")
+
+    # ---- slots: first plane drives, other planes paired by nearest time -------------
+    lead = planes[0]
+    interval = float(np.median(np.diff(lead["t"])))
+
+    def partner_index(p, k):
+        """Image of plane p belonging to slot k of the lead plane: the k-th one
+        when the planes alternate one-for-one (same count, offset < one
+        interval), otherwise the first image at or after the lead time."""
+        if len(p["t"]) == len(lead["t"]) and \
+                np.median(np.abs(p["t"] - lead["t"])) < interval:
+            return k
+        j = int(np.searchsorted(p["t"], lead["t"][k] - 1e-6))
+        return min(j, len(p["t"]) - 1)
+
+    rows = []
+    for k in range(len(lead["nums"])):
+        row = {"slot_idx": k, "time_s": round(float(lead["t"][k] - t0), 3)}
+        for p in planes:
+            j = partner_index(p, k)
+            row[f"{p['name']}_file"] = records[p["nums"][j]]["file"]
+            row[f"{p['name']}_time_s"] = round(float(p["t"][j] - t0), 3)
+            row[f"{p['name']}_superior_mm"] = round(float(p["sup_mm"][j]), 3)
+        rows.append(row)
+
+    summary = {
+        "mode": "planes",
+        "planes": [{"name": p["name"], "orientation": p["label"], "slice_location": p["location"],
+                    "n_images": len(p["nums"]), "interval_s": float(np.median(np.diff(p["t"]))),
+                    "first_time_s": float(p["t"][0] - t0)} for p in planes],
+        "slot_duration_s": float(np.median(np.diff(lead["t"]))),
+        "n_slots": len(rows),
+    }
+    if len(planes) >= 2:
+        a, b = planes[0], planes[1]
+        b_on_a = np.interp(a["t"], b["t"], b["sup_mm"])
+        corr = float(np.corrcoef(a["sup_mm"], b_on_a)[0, 1])
+        gaps = np.array([abs(r[f"{b['name']}_time_s"] - r[f"{a['name']}_time_s"]) for r in rows])
+        print(f"pairing {a['name']} -> {b['name']}: time gap median {np.median(gaps):.3f} s, "
+              f"max {gaps.max():.3f} s")
+        print(f"breathing agreement between planes: correlation {corr:+.2f} "
+              f"(near +1 expected: both see the same head-feet motion)")
+        if corr < 0.5:
+            print("WARNING: the two planes do not show the same breathing; check the time "
+                  "stamps, or whether the planes cut moving anatomy (liver / diaphragm).")
+        summary.update({"pair_gap_median_s": float(np.median(gaps)),
+                        "pair_gap_max_s": float(gaps.max()),
+                        "breathing_correlation": corr})
+
+    images = []
+    for p in planes:
+        for k, n in enumerate(p["nums"]):
+            images.append({"time_s": round(float(p["t"][k] - t0), 3), "plane": p["name"],
+                           "file": records[n]["file"], "instance": n,
+                           "superior_mm": round(float(p["sup_mm"][k]), 3)})
+    images.sort(key=lambda r: r["time_s"])
+    for i, r in enumerate(images):
+        r["chrono_idx"] = i
+    return rows, summary, images
+
+
+# =============================================================================
+# Main
+# =============================================================================
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mri_dir", required=True)
+    ap.add_argument("--out", default="slots.csv")
+    ap.add_argument("--mode", choices=["auto", "navigator", "planes"], default="auto")
+    ap.add_argument("--nav_trigger", type=float, default=None,
+                    help="navigator layout: force the navigator TriggerTime")
+    ap.add_argument("--order", default="auto",
+                    choices=["auto", *acquisition_orders(3).keys()],
+                    help="navigator layout: within-sweep acquisition order")
+    ap.add_argument("--reverse", action="store_true",
+                    help="navigator layout: positions swept in the opposite direction")
+    ap.add_argument("--fixed_threshold", type=float, default=0.3,
+                    help="navigator layout: position dependence below which the navigator is fixed")
+    ap.add_argument("--downsample", type=int, default=4)
+    ap.add_argument("--max_shift_px", type=int, default=24,
+                    help="planes layout: largest head-feet motion searched (pixels)")
+    args = ap.parse_args()
+
+    records = read_folder(args.mri_dir, with_pixels=True)
+    print(f"{len(records)} images read")
+    mode = detect_mode(records) if args.mode == "auto" else args.mode
+    print(f"mode: {mode}{' (auto-detected)' if args.mode == 'auto' else ''}")
+
+    if mode == "navigator":
+        rows, summary, images = run_navigator(records, args)
+    else:
+        rows, summary, images = run_planes(records, args)
+
+    with open(args.out, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    base = args.out.rsplit(".", 1)[0]
+    if images:
+        with open(base + "_images.csv", "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=["chrono_idx", "time_s", "plane", "file",
+                                                   "instance", "superior_mm"])
+            writer.writeheader()
+            writer.writerows(images)
+    with open(base + ".json", "w") as f:
         json.dump(summary, f, indent=2)
-    print(f"{len(rows)} slots -> {args.out}  (summary: {json_path})")
+    extra = f", {base}_images.csv" if images else ""
+    print(f"{len(rows)} slots -> {args.out}  (summary: {base}.json{extra})")
 
 
 if __name__ == "__main__":
