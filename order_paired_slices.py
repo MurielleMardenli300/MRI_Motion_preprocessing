@@ -10,6 +10,12 @@ B) "planes": a few FIXED planes imaged in alternation, without navigator
 python order_slices.py --mri_dir "/path/to/series" --out slots.csv            # auto-detect
 python order_slices.py --mri_dir "/path/to/series" --out slots.csv --mode planes
 
+Many patients at once (<root>/<patient>/study/bTFE_2Dnav*/):
+python order_slices.py --root "/path/to/main_folder" --out_dir "/path/to/ordered"
+    -> /path/to/ordered/<patient>/<series>_slots.csv (+ _images.csv, .json)
+       /path/to/ordered/batch_summary.csv  (one line per series: ok / error)
+    --study_dir study  --series_pattern "bTFE_2Dnav*"  are the defaults
+
 Layout A (navigator), worked out from the files themselves
   1. sweeps   : distinct AcquisitionTime values (start of each sweep)
   2. positions: distinct SliceLocation values, indexed in space (0..N-1)
@@ -39,7 +45,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fnmatch
 import json
+import os
+import traceback
 from collections import defaultdict
 
 import numpy as np
@@ -362,8 +371,14 @@ def run_planes(records, args):
 # =============================================================================
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mri_dir", required=True)
-    ap.add_argument("--out", default="slots.csv")
+    ap.add_argument("--mri_dir", default=None, help="One series folder")
+    ap.add_argument("--out", default="slots.csv", help="Output CSV for --mri_dir")
+    ap.add_argument("--root", default=None,
+                    help="Main folder: process every <root>/<patient>/<study_dir>/<series_pattern>")
+    ap.add_argument("--study_dir", default="study", help="Sub-folder of each patient holding the series")
+    ap.add_argument("--series_pattern", default="bTFE_2Dnav*", help="Series folder names to process")
+    ap.add_argument("--out_dir", default=None,
+                    help="With --root: where results go (default: <root>_ordered next to the main folder)")
     ap.add_argument("--mode", choices=["auto", "navigator", "planes"], default="auto")
     ap.add_argument("--nav_trigger", type=float, default=None,
                     help="navigator layout: force the navigator TriggerTime")
@@ -379,7 +394,69 @@ def main():
                     help="planes layout: largest head-feet motion searched (pixels)")
     args = ap.parse_args()
 
-    records = read_folder(args.mri_dir, with_pixels=True)
+    if bool(args.mri_dir) == bool(args.root):
+        ap.error("give either --mri_dir (one series) or --root (all patients)")
+    if args.mri_dir:
+        process_series(args.mri_dir, args.out, args)
+    else:
+        run_batch(args)
+
+
+def find_series(root, study_dir, pattern):
+    """[(patient, series folder)] for <root>/<patient>/<study_dir>/<pattern>."""
+    out = []
+    for patient in sorted(os.listdir(root)):
+        study = os.path.join(root, patient, study_dir)
+        if not os.path.isdir(study):
+            continue
+        for name in sorted(os.listdir(study)):
+            path = os.path.join(study, name)
+            if os.path.isdir(path) and fnmatch.fnmatch(name, pattern):
+                out.append((patient, path))
+    return out
+
+
+def run_batch(args):
+    series = find_series(args.root, args.study_dir, args.series_pattern)
+    if not series:
+        raise SystemExit(f"No {args.study_dir}/{args.series_pattern} folders under {args.root}")
+    out_dir = args.out_dir or os.path.normpath(args.root) + "_ordered"
+    patients = sorted({p for p, _ in series})
+    print(f"{len(series)} series in {len(patients)} patients -> {out_dir}")
+
+    log = []
+    for k, (patient, path) in enumerate(series, 1):
+        name = os.path.basename(os.path.normpath(path))
+        print(f"\n=== [{k}/{len(series)}] {patient} / {name}")
+        os.makedirs(os.path.join(out_dir, patient), exist_ok=True)
+        out_csv = os.path.join(out_dir, patient, f"{name}_slots.csv")
+        try:
+            n_slots, mode = process_series(path, out_csv, args)
+            log.append({"patient": patient, "series": name, "status": "ok", "mode": mode,
+                        "n_slots": n_slots, "slots_csv": out_csv, "error": ""})
+        except Exception as exc:                  # keep going with the other series
+            print(f"FAILED: {type(exc).__name__}: {exc}")
+            traceback.print_exc(limit=2)
+            log.append({"patient": patient, "series": name, "status": "failed", "mode": "",
+                        "n_slots": 0, "slots_csv": "", "error": f"{type(exc).__name__}: {exc}"})
+
+    summary_csv = os.path.join(out_dir, "batch_summary.csv")
+    with open(summary_csv, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(log[0]))
+        writer.writeheader()
+        writer.writerows(log)
+    n_ok = sum(r["status"] == "ok" for r in log)
+    print(f"\n{n_ok}/{len(log)} series ordered; summary -> {summary_csv}")
+    for r in log:
+        if r["status"] != "ok":
+            print(f"  failed: {r['patient']}/{r['series']}: {r['error']}")
+
+
+def process_series(mri_dir, out, args):
+    """Order one series folder; writes out (+ _images.csv, .json). Returns (n_slots, mode)."""
+    records = read_folder(mri_dir, with_pixels=True)
+    if not records:
+        raise ValueError(f"no DICOM images found in {mri_dir}")
     print(f"{len(records)} images read")
     mode = detect_mode(records) if args.mode == "auto" else args.mode
     print(f"mode: {mode}{' (auto-detected)' if args.mode == 'auto' else ''}")
@@ -389,11 +466,11 @@ def main():
     else:
         rows, summary, images = run_planes(records, args)
 
-    with open(args.out, "w", newline="") as f:
+    with open(out, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    base = args.out.rsplit(".", 1)[0]
+    base = out.rsplit(".", 1)[0]
     if images:
         with open(base + "_images.csv", "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=["chrono_idx", "time_s", "plane", "file",
@@ -403,7 +480,8 @@ def main():
     with open(base + ".json", "w") as f:
         json.dump(summary, f, indent=2)
     extra = f", {base}_images.csv" if images else ""
-    print(f"{len(rows)} slots -> {args.out}  (summary: {base}.json{extra})")
+    print(f"{len(rows)} slots -> {out}  (summary: {base}.json{extra})")
+    return len(rows), mode
 
 
 if __name__ == "__main__":

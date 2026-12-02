@@ -4,6 +4,15 @@ Step 2 - navigator-based 4D reconstruction.
 python reconstruct_4d.py --mri_dir "/path/to/all_1188_files" --slots slots.csv \
     --out_dir /path/to/recon --name paired_01
 
+Many patients at once (same layout as order_paired_slices.py --root):
+python reconstruct_4d.py --root /path/to/main_folder --ordered_dir /path/to/ordered \
+    --out_dir /path/to/recon
+    DICOMs : <root>/<patient>/study/<series>/
+    CSVs   : <ordered_dir>/<patient>/<series>_slots.csv (+ .json), default <root>_ordered
+    output : <out_dir>/<patient>/<series>/native/... , default <root>_4d
+    Series listed as failed in <ordered_dir>/batch_summary.csv, and "planes"
+    series (no navigator), are skipped. <out_dir>/recon_summary.csv lists them all.
+
 For every slot t (one per ~450 ms) the scanner measured ONE data slice, at
 position p_t. The volume for time t is completed with, at every other
 position, the data slice (from another sweep) whose navigator shows the
@@ -20,7 +29,7 @@ Outputs (in <out_dir>/<name>/)
   native/frame_XXXX.nii.gz  full resolution, exact scanner geometry and raw
                             intensities -> opens correctly in 3D Slicer in all
                             three planes
-  train/<prefix>XXXX.nii.gz (only with --train_size) resized + [0,1]-normalised
+  train/t_<n>.nii.gz        (only with --train_size) resized + [0,1]-normalised
                             copies for the training pipeline; check axis order
                             and flips against one Nav_dataset volume
   reconstruction_log.csv, breathing_state.npy, breathing_state.png
@@ -32,19 +41,32 @@ import argparse
 import csv
 import json
 import os
+import traceback
 
 import numpy as np
 
-from utils import (
-    dominant_period,
-    fill_nan_in_time,
-    fixed_navigator_state,
-    lag1_autocorr,
-    read_dicom,
-    shift_navigator_state,
-    smooth,
-    zflat,
-)
+try:                                    # helpers saved as utils.py (mri4d_v2)
+    from utils import (
+        dominant_period,
+        fill_nan_in_time,
+        fixed_navigator_state,
+        lag1_autocorr,
+        read_dicom,
+        shift_navigator_state,
+        smooth,
+        zflat,
+    )
+except ImportError:                     # or as mri4d_common.py (first version)
+    from mri4d_common import (
+        dominant_period,
+        fill_nan_in_time,
+        fixed_navigator_state,
+        lag1_autocorr,
+        read_dicom,
+        shift_navigator_state,
+        smooth,
+        zflat,
+    )
 
 
 # =============================================================================
@@ -134,10 +156,18 @@ def native_geometry(ipp_by_pos: dict, iop: np.ndarray, pixel_spacing):
 # =============================================================================
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mri_dir", required=True)
-    ap.add_argument("--slots", required=True, help="slots.csv from order_slices.py")
-    ap.add_argument("--out_dir", required=True)
-    ap.add_argument("--name", required=True, help="Output folder (= sequence name)")
+    ap.add_argument("--mri_dir", default=None, help="One series: DICOM folder")
+    ap.add_argument("--slots", default=None, help="One series: slots.csv from order_slices.py")
+    ap.add_argument("--out_dir", default=None,
+                    help="Output folder (default with --root: <root>_4d)")
+    ap.add_argument("--name", default=None, help="One series: output sub-folder (= sequence name)")
+    ap.add_argument("--root", default=None,
+                    help="All patients: main folder <root>/<patient>/<study_dir>/<series>")
+    ap.add_argument("--ordered_dir", default=None,
+                    help="With --root: where order_paired_slices.py wrote the CSVs (default <root>_ordered)")
+    ap.add_argument("--study_dir", default="study")
+    ap.add_argument("--series_pattern", default="bTFE_2Dnav*",
+                    help="With --root, used only if batch_summary.csv is missing")
     ap.add_argument("--state", choices=["auto", "fixed", "shift"], default="auto")
     ap.add_argument("--n_pcs", type=int, default=3)
     ap.add_argument("--smooth", type=int, default=None,
@@ -152,12 +182,114 @@ def main():
                     help="Also write resized volumes, axes (left-right, AP, head-feet), e.g. 32 64 64")
     ap.add_argument("--train_flip", nargs="*", type=int, default=[],
                     help="Axes (0,1,2) of the training volume to flip")
-    ap.add_argument("--prefix", default="im", help="Training file prefix (2 characters)")
+    ap.add_argument("--prefix", default="t_",
+                    help="Training file prefix, 2 characters (Nav_dataset loader: 't_')")
+    ap.add_argument("--pad", type=int, default=0,
+                    help="Zero-padding of the frame number (Nav_dataset loader: none -> t_0, t_1, ...)")
     args = ap.parse_args()
 
-    with open(args.slots) as f:
+    if args.root:
+        if args.mri_dir or args.slots:
+            ap.error("use either --root, or --mri_dir + --slots")
+        run_batch(args)
+    else:
+        if not (args.mri_dir and args.slots and args.out_dir and args.name):
+            ap.error("one series needs --mri_dir, --slots, --out_dir and --name (or use --root)")
+        reconstruct_series(args.mri_dir, args.slots, args.out_dir, args.name, args)
+
+
+def batch_jobs(args, ordered_dir):
+    """[(patient, series, dicom folder, slots csv, reason-to-skip or None)]."""
+    import fnmatch
+    jobs = []
+    log = os.path.join(ordered_dir, "batch_summary.csv")
+    if os.path.isfile(log):
+        with open(log) as f:
+            for r in csv.DictReader(f):
+                dicom = os.path.join(args.root, r["patient"], args.study_dir, r["series"])
+                slots = r.get("slots_csv") or os.path.join(ordered_dir, r["patient"], f"{r['series']}_slots.csv")
+                if not os.path.isfile(slots):       # results folder moved: look next to the log
+                    slots = os.path.join(ordered_dir, r["patient"], f"{r['series']}_slots.csv")
+                skip = None
+                if r["status"] != "ok":
+                    skip = f"ordering failed ({r['error']})"
+                elif r.get("mode") == "planes":
+                    skip = "planes layout (no navigator): nothing to reconstruct in 3D"
+                jobs.append((r["patient"], r["series"], dicom, slots, skip))
+        return jobs
+    # no log: every <ordered_dir>/<patient>/<series>_slots.csv whose series exists
+    for patient in sorted(os.listdir(ordered_dir)):
+        pdir = os.path.join(ordered_dir, patient)
+        if not os.path.isdir(pdir):
+            continue
+        for name in sorted(os.listdir(pdir)):
+            if not name.endswith("_slots.csv"):
+                continue
+            series = name[: -len("_slots.csv")]
+            if not fnmatch.fnmatch(series, args.series_pattern):
+                continue
+            jobs.append((patient, series, os.path.join(args.root, patient, args.study_dir, series),
+                         os.path.join(pdir, name), None))
+    return jobs
+
+
+def run_batch(args):
+    ordered_dir = args.ordered_dir or os.path.normpath(args.root) + "_ordered"
+    out_dir = args.out_dir or os.path.normpath(args.root) + "_4d"
+    if not os.path.isdir(ordered_dir):
+        raise SystemExit(f"No ordered CSVs at {ordered_dir} (run order_paired_slices.py --root first, "
+                         "or give --ordered_dir)")
+    jobs = batch_jobs(args, ordered_dir)
+    if not jobs:
+        raise SystemExit(f"No *_slots.csv found under {ordered_dir}")
+    print(f"{len(jobs)} series listed in {ordered_dir} -> {out_dir}")
+
+    log = []
+    for k, (patient, series, dicom, slots, skip) in enumerate(jobs, 1):
+        print(f"\n=== [{k}/{len(jobs)}] {patient} / {series}")
+        entry = {"patient": patient, "series": series, "status": "", "n_frames": 0,
+                 "output": "", "note": ""}
+        if skip is None and not os.path.isdir(dicom):
+            skip = f"DICOM folder not found: {dicom}"
+        if skip is None and not os.path.isfile(slots):
+            skip = f"slots CSV not found: {slots}"
+        if skip:
+            print(f"skipped: {skip}")
+            entry.update(status="skipped", note=skip)
+            log.append(entry)
+            continue
+        try:
+            n = reconstruct_series(dicom, slots, os.path.join(out_dir, patient), series, args)
+            entry.update(status="ok", n_frames=n, output=os.path.join(out_dir, patient, series))
+        except Exception as exc:               # keep going with the other series
+            print(f"FAILED: {type(exc).__name__}: {exc}")
+            traceback.print_exc(limit=2)
+            entry.update(status="failed", note=f"{type(exc).__name__}: {exc}")
+        log.append(entry)
+
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, "recon_summary.csv")
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(log[0]))
+        w.writeheader()
+        w.writerows(log)
+    counts = {s: sum(e["status"] == s for e in log) for s in ("ok", "skipped", "failed")}
+    print(f"\n{counts['ok']} reconstructed, {counts['skipped']} skipped, {counts['failed']} failed "
+          f"-> {path}")
+    for e in log:
+        if e["status"] != "ok":
+            print(f"  {e['status']}: {e['patient']}/{e['series']}: {e['note']}")
+
+
+def reconstruct_series(mri_dir, slots_csv, out_dir, name, args):
+    """Reconstruct one series; returns the number of frames written."""
+    with open(slots_csv) as f:
         rows = sorted(csv.DictReader(f), key=lambda r: int(r["slot_idx"]))
-    summary_path = args.slots.rsplit(".", 1)[0] + ".json"
+    if not rows:
+        raise ValueError(f"{slots_csv} is empty")
+    if "nav_file" not in rows[0] or "data_file" not in rows[0]:
+        raise ValueError(f"{slots_csv} has no nav_file/data_file columns: not a navigator series")
+    summary_path = slots_csv.rsplit(".", 1)[0] + ".json"
     summary = json.load(open(summary_path)) if os.path.exists(summary_path) else {}
     method = args.state if args.state != "auto" else \
         ("fixed" if summary.get("navigator_fixed") else "shift")
@@ -170,8 +302,8 @@ def main():
 
     navs, datas, data_recs = [], [], []
     for r in rows:
-        navs.append(read_dicom(os.path.join(args.mri_dir, r["nav_file"]))["img"])
-        rec = read_dicom(os.path.join(args.mri_dir, r["data_file"]))
+        navs.append(read_dicom(os.path.join(mri_dir, r["nav_file"]))["img"])
+        rec = read_dicom(os.path.join(mri_dir, r["data_file"]))
         datas.append(rec["img"])
         data_recs.append(rec)
     navs, datas = np.stack(navs), np.stack(datas)
@@ -204,7 +336,7 @@ def main():
     col_of = {int(p): j for j, p in enumerate(pos_list)}
     print(f"voxel size (mm): {np.round(np.linalg.norm(affine[:3, :3], axis=0), 3).tolist()}")
 
-    seq_dir = os.path.join(args.out_dir, args.name)
+    seq_dir = os.path.join(out_dir, name)
     native_dir, train_dir = os.path.join(seq_dir, "native"), os.path.join(seq_dir, "train")
     if not args.no_native:
         os.makedirs(native_dir, exist_ok=True)
@@ -231,7 +363,8 @@ def main():
             sp = np.linalg.norm(affine[:3, :3], axis=0)[[2, 0, 1]] * \
                 np.array(vol.transpose(2, 0, 1).shape) / np.array(args.train_size)
             nib.save(nib.Nifti1Image(tv, np.diag([*sp, 1.0])),
-                     os.path.join(train_dir, f"{args.prefix}{t:04d}.nii.gz"))
+                     os.path.join(train_dir, f"{args.prefix}{t:0{args.pad}d}.nii.gz"
+                                  if args.pad else f"{args.prefix}{t}.nii.gz"))
         if t % 100 == 0:
             print(f"  frame {t}/{T}")
 
@@ -259,6 +392,7 @@ def main():
     except ImportError:
         pass
     print(f"done -> {seq_dir}")
+    return len(range(0, T, args.frame_step))
 
 
 if __name__ == "__main__":
