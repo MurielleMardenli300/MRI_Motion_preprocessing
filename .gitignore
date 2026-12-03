@@ -3,3 +3,8 @@ __pycache/*
 *.csv
 *.png
 *.json
+*.txt
+
+*.pyc
+
+utils.cpython-311.pyc

@@ -149,6 +149,40 @@ def fixed_navigator_state(navs: np.ndarray, factor: int, n_pcs: int):
     return scores, explained
 
 
+def diaphragm_state(navs: np.ndarray, positions: np.ndarray, factor: int = 2,
+                    max_shift_px: int = 24, correct_positions: bool = True):
+    """Navigator at ONE fixed plane: head-feet shift of each navigator image vs
+    the median navigator, measured on the strongest moving horizontal edges
+    (liver dome / lung base). Insensitive to contrast changes, unlike PCA: the
+    data slice excited just before each navigator changes its intensity with the
+    data position (spin history), which PCA mistakes for breathing.
+
+    correct_positions: subtract each data position's median shift (its 22 or so
+    samples cover random breathing phases, so their median is the same for every
+    position unless something position-dependent biases the measurement).
+    Returns (shift in pixels, + = anatomy moved down the image = inhalation for
+    head-at-top sagittal images, fraction of the shift variance explained by the
+    data position before correction)."""
+    small = np.stack([block_downsample(n, factor) for n in navs]).astype(np.float64)
+    small = (small - small.mean(axis=(1, 2), keepdims=True)) / (small.std(axis=(1, 2), keepdims=True) + 1e-6)
+    ref = np.median(small, axis=0)
+    edge = np.abs(np.gradient(ref, axis=0))                  # horizontal edges (head-feet gradient)
+    moving = small.std(axis=0)
+    weight = edge * moving
+    weight = np.where(weight >= np.percentile(weight, 80), weight, 0.0)
+    weight /= weight.max() + 1e-8
+    max_shift = max(1, int(round(max_shift_px / factor)))
+    shift = np.array([vertical_shift(im, ref, weight, max_shift) for im in small]) * factor
+    pos_frac = 0.0
+    if positions is not None:
+        means = {p: np.median(shift[positions == p]) for p in np.unique(positions)}
+        fitted = np.array([means[p] for p in positions])
+        pos_frac = float(np.var(fitted) / (np.var(shift) + 1e-12))
+        if correct_positions:
+            shift = shift - fitted + np.median(shift)
+    return shift, pos_frac
+
+
 def shift_navigator_state(navs: np.ndarray, positions: np.ndarray, factor: int,
                           max_shift_px: int, min_std_px: float):
     """Navigator NOT at a fixed plane: per-position head-feet shift vs that
@@ -210,8 +244,13 @@ def dominant_period(x: np.ndarray, dt: float) -> float:
 def acquisition_orders(n_pos: int) -> dict[str, list[int]]:
     """Candidate orders of positions within one sweep (position = spatial index)."""
     even, odd = list(range(0, n_pos, 2)), list(range(1, n_pos, 2))
-    return {
+    orders = {
         "sequential": list(range(n_pos)),
         "interleaved_even_first": even + odd,
         "interleaved_odd_first": odd + even,
     }
+    for step in (3, 4, 5):                                   # interleave by 3, 4, 5 slices
+        orders[f"interleaved_step{step}"] = [i for start in range(step) for i in range(start, n_pos, step)]
+    # (orders run backwards are not tested: the smoothness test cannot tell an
+    #  order from its reverse; use --reverse if the positions were swept the other way)
+    return orders
