@@ -54,6 +54,7 @@ try:                                    # helpers saved as utils.py (mri4d_v2)
         fill_nan_in_time,
         diaphragm_state,
         fixed_navigator_state,
+        navigator_is_fixed,
         remove_position_effect,
         lag1_autocorr,
         read_dicom,
@@ -67,6 +68,7 @@ except ImportError:                     # or as mri4d_common.py (first version)
         fill_nan_in_time,
         diaphragm_state,
         fixed_navigator_state,
+        navigator_is_fixed,
         remove_position_effect,
         lag1_autocorr,
         read_dicom,
@@ -92,19 +94,26 @@ def compute_state(navs, positions, method, n_pcs, factor, max_shift_px, min_std_
                 + (" -- HIGH: navigator contrast depends on the data position" if pos_frac > 0.2 else ""))
         return state, info
     if method == "fixed":
-        state, explained = fixed_navigator_state(navs, factor, n_pcs)
-        info = f"navigator PCA, explained variance {np.round(explained, 3).tolist()}"
-        state, frac = remove_position_effect(state, positions) if correct_positions else (state, 0.0)
-        info += (f" | share of PC1 explained by the data slice position {frac:.2f}"
-                 + (" (removed)" if correct_positions else ""))
-        if frac > 0.3:
-            info += " -- the navigator contrast follows the slice position; without this correction the matching would be wrong"
+        raw_pc1 = fixed_navigator_state(navs, factor, 1)[0][:, 0]
+        frac = remove_position_effect(raw_pc1, positions)[1]          # how much PC1 followed position
+        state, explained = fixed_navigator_state(navs, factor, n_pcs,
+                                                 positions=positions if correct_positions else None)
+        info = (f"navigator PCA{' (each position mean image removed)' if correct_positions else ''}, "
+                f"explained variance {np.round(explained, 3).tolist()} | without that correction "
+                f"{frac:.2f} of PC1 would follow the data slice position")
         if smooth_k > 1:
             state = np.stack([smooth(state[:, i], smooth_k) for i in range(state.shape[1])], 1)
         return state, info
     raw, unreliable = shift_navigator_state(navs, positions, factor, max_shift_px, min_std_px)
-    state = smooth(fill_nan_in_time(raw), smooth_k)[:, None]
     n_pos = len(np.unique(positions))
+    if len(unreliable) > n_pos / 2:
+        # too few positions with measurable motion: a constant state would copy the
+        # same sweep into every frame -> use the position-corrected PCA state
+        state, info = compute_state(navs, positions, "fixed", n_pcs, factor, max_shift_px, min_std_px,
+                                    1, pixel_mm, correct_positions)
+        return state, (f"head-feet shift visible at only {n_pos - len(unreliable)}/{n_pos} positions "
+                       f"-> fell back to {info}")
+    state = smooth(fill_nan_in_time(raw), smooth_k)[:, None]
     info = (f"head-feet shift, {n_pos - len(unreliable)}/{n_pos} positions with visible motion"
             + (f" (none at {unreliable})" if unreliable else ""))
     return state, info
@@ -397,8 +406,14 @@ def reconstruct_series(mri_dir, slots_csv, out_dir, name, args):
         raise ValueError(f"{slots_csv} has no nav_file/data_file columns: not a navigator series")
     summary_path = slots_csv.rsplit(".", 1)[0] + ".json"
     summary = json.load(open(summary_path)) if os.path.exists(summary_path) else {}
-    method = args.state if args.state != "auto" else \
-        ("fixed" if summary.get("navigator_fixed") else "shift")
+    if args.state != "auto":
+        method = args.state
+    else:
+        st = summary.get("role_stats", {})
+        nav_k, dat_k = str(summary.get("nav_trigger_ms")), str(summary.get("data_trigger_ms"))
+        fixed = navigator_is_fixed(st, nav_k, dat_k) if (nav_k in st and dat_k in st) \
+            else bool(summary.get("navigator_fixed"))
+        method = "fixed" if fixed else "shift"
     smooth_k = args.smooth if args.smooth is not None else (1 if method == "fixed" else 3)
     slot_dt = float(summary.get("slot_duration_s", 0.45))
 
@@ -419,6 +434,9 @@ def reconstruct_series(mri_dir, slots_csv, out_dir, name, args):
                                 args.max_shift_px, args.min_std_px, smooth_k,
                                 pixel_mm=float(data_recs[0]["pixel_spacing"][0]),
                                 correct_positions=not args.no_position_correction)
+    if not np.isfinite(state).all() or np.allclose(state.std(0), 0):
+        raise ValueError("breathing state is constant or invalid: every frame would repeat the same "
+                         "sweep. Try --state fixed or --state diaphragm for this series.")
     direction = breathing_direction(smooth(state[:, 0], 3))
     print(f"state: {info}")
     print(f"state check: lag-1 autocorrelation {lag1_autocorr(state[:, 0]):.2f} (want > 0.7), "

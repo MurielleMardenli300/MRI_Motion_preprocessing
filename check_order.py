@@ -40,7 +40,14 @@ def main():
     print(f"majority: navigator trigger {major['nav']} ms, order {major['order']}, fixed plane {major['fixed']}\n")
     n_bad = 0
     for r in rows:
-        flags = [k for k in ("nav", "order", "fixed") if str(r[k]) != major[k]]
+        flags = [k for k in ("order", "fixed") if str(r[k]) != major[k]]
+        try:                                   # 295 / 297 / 298 ms is timing jitter, not a different role
+            if abs(float(r["nav"]) - float(major["nav"])) > 10:
+                flags.insert(0, "nav")
+        except (TypeError, ValueError):
+            flags.insert(0, "nav")
+        if any(v != v for v in r["scores"].values()):   # NaN scores: no usable navigator state
+            flags.append("order test failed (NaN)")
         n_bad += bool(flags)
         mark = "   <-- differs: " + ", ".join(flags) if flags else ""
         best = sorted(r["scores"].items(), key=lambda kv: -kv[1])[:3]

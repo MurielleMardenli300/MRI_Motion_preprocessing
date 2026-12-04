@@ -59,6 +59,7 @@ from utils import (
     dicom_time_to_s,
     diaphragm_state,
     far_position_ncc,
+    navigator_is_fixed,
     fixed_navigator_state,
     remove_position_effect,
     lag1_autocorr,
@@ -163,9 +164,13 @@ def order_test(slots, nav_trigger, n_sweeps, n_pos, fixed: bool, factor: int):
     if fixed:
         # PCA state with each position's mean removed: otherwise a navigator whose
         # contrast follows the data position makes "sequential" look smoothest
-        state = remove_position_effect(fixed_navigator_state(navs, factor, 1)[0][:, 0], positions)[0]
+        state = fixed_navigator_state(navs, factor, 1, positions=positions)[0][:, 0]
     else:
-        state, _ = shift_navigator_state(navs, positions, factor, 24, 0.5)
+        state, unreliable = shift_navigator_state(navs, positions, factor, 24, 0.5)
+        if len(unreliable) > n_pos / 2:              # no usable motion: fall back to the PCA state
+            print(f"  head-feet shift visible at only {n_pos - len(unreliable)}/{n_pos} positions "
+                  "-> order test uses the position-corrected PCA state instead")
+            state = fixed_navigator_state(navs, factor, 1, positions=positions)[0][:, 0]
     lookup = {k: state[i] for i, k in enumerate(keys)}
     scores = {}
     for name, order in acquisition_orders(n_pos).items():
@@ -199,7 +204,8 @@ def run_navigator(records, args):
     else:
         print(f"navigator detected: trigger {nav:g} ms")
     data = [t for t in triggers if t != nav][0]
-    fixed = stats[nav]["position_dependence"] <= args.fixed_threshold
+    fixed = navigator_is_fixed(stats, nav, data) if args.fixed_threshold is None else \
+        stats[nav]["position_dependence"] <= args.fixed_threshold
     print("navigator at a FIXED plane: " + ("yes -> PCA state" if fixed else
           "NO (it changes with position) -> per-position head-feet shift state"))
     if not fixed and args.nav_trigger is None:
@@ -397,8 +403,9 @@ def main():
                     help="navigator layout: within-sweep acquisition order")
     ap.add_argument("--reverse", action="store_true",
                     help="navigator layout: positions swept in the opposite direction")
-    ap.add_argument("--fixed_threshold", type=float, default=0.3,
-                    help="navigator layout: position dependence below which the navigator is fixed")
+    ap.add_argument("--fixed_threshold", type=float, default=None,
+                    help="navigator layout: old rule, navigator fixed if its PCA position dependence "
+                         "is below this (default: compare images far apart, see navigator_is_fixed)")
     ap.add_argument("--downsample", type=int, default=4)
     ap.add_argument("--max_shift_px", type=int, default=24,
                     help="planes layout: largest head-feet motion searched (pixels)")

@@ -143,10 +143,30 @@ def vertical_shift(img: np.ndarray, ref: np.ndarray, weight: np.ndarray, max_shi
     return (k - max_shift) + offset
 
 
-def fixed_navigator_state(navs: np.ndarray, factor: int, n_pcs: int):
-    """Navigator at one fixed plane: PCA of the navigator images."""
-    scores, explained = pca_scores(zflat(navs, factor), n_pcs)
+def fixed_navigator_state(navs: np.ndarray, factor: int, n_pcs: int, positions=None):
+    """Navigator at one fixed plane: PCA of the navigator images.
+
+    With positions: each data position's mean navigator image is subtracted
+    first, so the contrast change caused by the preceding data slice (which
+    follows its position) is removed before the PCA and breathing becomes the
+    main component."""
+    x = zflat(navs, factor)
+    if positions is not None:
+        x = x.copy()
+        for p in np.unique(positions):
+            m = positions == p
+            x[m] -= x[m].mean(0)
+    scores, explained = pca_scores(x, n_pcs)
     return scores, explained
+
+
+def navigator_is_fixed(stats: dict, nav, data) -> bool:
+    """Fixed-plane navigator if its images change much less between distant
+    positions than the data images do (robust to navigator contrast changes)."""
+    sn, sd = stats.get(nav, {}), stats.get(data, {})
+    if "far_vs_same_drop" in sn and "far_vs_same_drop" in sd:
+        return sn["far_vs_same_drop"] < 0.5 * sd["far_vs_same_drop"]
+    return sn.get("position_dependence", 1.0) <= 0.3
 
 
 def diaphragm_state(navs: np.ndarray, positions: np.ndarray, factor: int = 2,
