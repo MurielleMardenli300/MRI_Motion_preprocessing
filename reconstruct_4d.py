@@ -4,6 +4,18 @@ Step 2 - navigator-based 4D reconstruction.
 python reconstruct_4d.py --mri_dir "/path/to/all_1188_files" --slots slots.csv \
     --out_dir /path/to/recon --name paired_01
 
+Many patients at once (same layout as order_paired_slices.py --root):
+python reconstruct_4d.py --root /path/to/main_folder --ordered_dir /path/to/ordered \
+    --out_dir /path/to/recon
+    DICOMs : <root>/<patient>/study/<series>/
+    CSVs   : <ordered_dir>/<patient>/<series>_slots.csv (+ .json), default <root>_ordered
+    output : <out_dir>/<patient>/<series>/native/... , default <root>_4d
+    --output bins : instead of a volume every slot, one volume per breathing-phase
+    bin of an average cycle (--n_bins, default 6), built from real slices only,
+    each used exactly once -> <out>/<series>/bins/bin_XX.nii.gz + bins_4d.nii.gz
+    Series listed as failed in <ordered_dir>/batch_summary.csv, and "planes"
+    series (no navigator), are skipped. <out_dir>/recon_summary.csv lists them all.
+
 For every slot t (one per ~450 ms) the scanner measured ONE data slice, at
 position p_t. The volume for time t is completed with, at every other
 position, the data slice (from another sweep) whose navigator shows the
@@ -20,7 +32,7 @@ Outputs (in <out_dir>/<name>/)
   native/frame_XXXX.nii.gz  full resolution, exact scanner geometry and raw
                             intensities -> opens correctly in 3D Slicer in all
                             three planes
-  train/<prefix>XXXX.nii.gz (only with --train_size) resized + [0,1]-normalised
+  train/t_<n>.nii.gz        (only with --train_size) resized + [0,1]-normalised
                             copies for the training pipeline; check axis order
                             and flips against one Nav_dataset volume
   reconstruction_log.csv, breathing_state.npy, breathing_state.png
@@ -32,28 +44,61 @@ import argparse
 import csv
 import json
 import os
+import traceback
 
 import numpy as np
 
-from utils import (
-    dominant_period,
-    fill_nan_in_time,
-    fixed_navigator_state,
-    lag1_autocorr,
-    read_dicom,
-    shift_navigator_state,
-    smooth,
-    zflat,
-)
+try:                                    # helpers saved as utils.py (mri4d_v2)
+    from utils import (
+        dominant_period,
+        fill_nan_in_time,
+        diaphragm_state,
+        fixed_navigator_state,
+        remove_position_effect,
+        lag1_autocorr,
+        read_dicom,
+        shift_navigator_state,
+        smooth,
+        zflat,
+    )
+except ImportError:                     # or as mri4d_common.py (first version)
+    from mri4d_common import (
+        dominant_period,
+        fill_nan_in_time,
+        diaphragm_state,
+        fixed_navigator_state,
+        remove_position_effect,
+        lag1_autocorr,
+        read_dicom,
+        shift_navigator_state,
+        smooth,
+        zflat,
+    )
 
 
 # =============================================================================
 # Core steps (no file I/O, testable)
 # =============================================================================
-def compute_state(navs, positions, method, n_pcs, factor, max_shift_px, min_std_px, smooth_k):
+def compute_state(navs, positions, method, n_pcs, factor, max_shift_px, min_std_px, smooth_k,
+                  pixel_mm=1.0, correct_positions=True):
+    if method == "diaphragm":
+        shift, pos_frac = diaphragm_state(navs, positions, factor=max(1, factor // 2),
+                                          max_shift_px=max_shift_px, correct_positions=correct_positions)
+        state = smooth(shift, smooth_k)[:, None]
+        amp = (np.percentile(shift, 95) - np.percentile(shift, 5)) * pixel_mm
+        info = (f"navigator head-feet shift: 5-95% range {amp:.1f} mm | share of it explained by the "
+                f"data slice position {pos_frac:.2f}"
+                + (" (removed)" if correct_positions else "")
+                + (" -- HIGH: navigator contrast depends on the data position" if pos_frac > 0.2 else ""))
+        return state, info
     if method == "fixed":
         state, explained = fixed_navigator_state(navs, factor, n_pcs)
         info = f"navigator PCA, explained variance {np.round(explained, 3).tolist()}"
+        state, frac = remove_position_effect(state, positions) if correct_positions else (state, 0.0)
+        info += (f" | share of PC1 explained by the data slice position {frac:.2f}"
+                 + (" (removed)" if correct_positions else ""))
+        if frac > 0.3:
+            info += " -- the navigator contrast follows the slice position; without this correction the matching would be wrong"
         if smooth_k > 1:
             state = np.stack([smooth(state[:, i], smooth_k) for i in range(state.shape[1])], 1)
         return state, info
@@ -67,6 +112,73 @@ def compute_state(navs, positions, method, n_pcs, factor, max_shift_px, min_std_
 
 def breathing_direction(state1d: np.ndarray) -> np.ndarray:
     return np.where(np.gradient(state1d) >= 0, 1, -1)
+
+
+def phase_bins(s1d, n_bins, smooth_k=3, edges_mode="amplitude"):
+    """Breathing-phase bin of every slot (amplitude + direction binning).
+
+    The state is oriented so that inhalation increases it (end-exhale = the
+    extreme where the signal dwells longer). Half of the bins cover inhalation
+    (low -> high amplitude), half exhalation (high -> low). edges_mode
+    "amplitude": equal steps between the 2nd and 98th percentile of the state, so
+    bins are evenly spaced in breathing depth; "quantile": equal numbers of slots
+    per bin (bins then crowd at end-exhale, where breathing rests).
+    Bin 0 = start of inhalation (end-exhale)."""
+    x = smooth(s1d, smooth_k) if smooth_k > 1 else s1d.copy()
+    lo, hi = np.percentile(x, [5, 95])
+    band = 0.25 * (hi - lo)
+    if (x > hi - band).mean() > (x < lo + band).mean():      # dwells at the top -> top is end-exhale
+        x = -x
+    direction = np.where(np.gradient(x) >= 0, 1, -1)         # +1 inhaling, -1 exhaling
+    n_half = n_bins // 2
+    bins = np.zeros(len(x), dtype=int)
+    for d, offset in ((1, 0), (-1, n_half)):
+        idx = np.where(direction == d)[0]
+        if edges_mode == "quantile":
+            edges = np.quantile(x[idx], np.linspace(0, 1, n_half + 1))
+        else:
+            a, b = np.percentile(x, [2, 98])
+            edges = np.linspace(a, b, n_half + 1)
+        level = np.clip(np.searchsorted(edges, x[idx], side="right") - 1, 0, n_half - 1)
+        if d == -1:
+            level = n_half - 1 - level                       # exhalation runs high -> low
+        bins[idx] = offset + level
+    return bins, x, direction
+
+
+def write_bins(seq_dir, datas, positions, bins, x, n_bins, spatial_order, affine, combine):
+    """One volume per breathing-phase bin, built only from real slices: each slot
+    is used in exactly one bin. Returns the coverage table [bin, position] = n slices."""
+    import nibabel as nib
+    bin_dir = os.path.join(seq_dir, "bins")
+    os.makedirs(bin_dir, exist_ok=True)
+    cover = np.zeros((n_bins, len(spatial_order)), dtype=int)
+    vols = []
+    for b in range(n_bins):
+        slices = []
+        for j, p in enumerate(spatial_order):
+            idx = np.where((bins == b) & (positions == p))[0]
+            cover[b, j] = len(idx)
+            if len(idx) == 0:
+                slices.append(np.full(datas.shape[1:], np.nan, np.float32))   # no real data
+            elif combine == "mean":
+                slices.append(datas[idx].mean(0))
+            else:                                            # the single slice closest to the bin centre
+                centre = np.median(x[bins == b])
+                slices.append(datas[idx[np.argmin(np.abs(x[idx] - centre))]])
+        vol = np.stack([sl.T for sl in slices], axis=-1).astype(np.float32)
+        vols.append(vol)
+        nib.save(nib.Nifti1Image(np.nan_to_num(vol), affine), os.path.join(bin_dir, f"bin_{b:02d}.nii.gz"))
+    nib.save(nib.Nifti1Image(np.nan_to_num(np.stack(vols, -1)), affine),
+             os.path.join(seq_dir, "bins_4d.nii.gz"))
+    with open(os.path.join(seq_dir, "bins_coverage.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["bin", "phase"] + [f"pos_{p}" for p in spatial_order])
+        half = n_bins // 2
+        for b in range(n_bins):
+            phase = f"inhale {b + 1}/{half}" if b < half else f"exhale {b - half + 1}/{half}"
+            w.writerow([b, phase] + cover[b].tolist())
+    return cover
 
 
 def match_slices(state, direction, positions, use_direction=True):
@@ -134,11 +246,35 @@ def native_geometry(ipp_by_pos: dict, iop: np.ndarray, pixel_spacing):
 # =============================================================================
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mri_dir", required=True)
-    ap.add_argument("--slots", required=True, help="slots.csv from order_slices.py")
-    ap.add_argument("--out_dir", required=True)
-    ap.add_argument("--name", required=True, help="Output folder (= sequence name)")
-    ap.add_argument("--state", choices=["auto", "fixed", "shift"], default="auto")
+    ap.add_argument("--mri_dir", default=None, help="One series: DICOM folder")
+    ap.add_argument("--slots", default=None, help="One series: slots.csv from order_slices.py")
+    ap.add_argument("--out_dir", default=None,
+                    help="Output folder (default with --root: <root>_4d)")
+    ap.add_argument("--name", default=None, help="One series: output sub-folder (= sequence name)")
+    ap.add_argument("--root", default=None,
+                    help="All patients: main folder <root>/<patient>/<study_dir>/<series>")
+    ap.add_argument("--ordered_dir", default=None,
+                    help="With --root: where order_paired_slices.py wrote the CSVs (default <root>_ordered)")
+    ap.add_argument("--study_dir", default="study")
+    ap.add_argument("--series_pattern", default="bTFE_2Dnav*",
+                    help="With --root, used only if batch_summary.csv is missing")
+    ap.add_argument("--output", choices=["frames", "bins", "sweeps"], default="frames",
+                    help="frames: a volume every slot (~450 ms), missing positions copied from "
+                         "the closest breathing state; bins: one volume per breathing-phase bin "
+                         "of an average cycle, real slices only, each used once; sweeps: one "
+                         "volume per sweep, its own real slices stacked, no matching (a check of "
+                         "the slice placement; motion-blurred over the ~13 s sweep)")
+    ap.add_argument("--n_bins", type=int, default=6, help="bins: number of phase bins (even, default 6)")
+    ap.add_argument("--bin_edges", choices=["amplitude", "quantile"], default="amplitude",
+                    help="bins: evenly spaced in breathing depth (default) or equal slots per bin")
+    ap.add_argument("--combine", choices=["mean", "closest"], default="mean",
+                    help="bins: average the real slices of a bin, or keep the one closest to its centre")
+    ap.add_argument("--state", choices=["auto", "diaphragm", "fixed", "shift"], default="auto",
+                    help="auto: fixed (PCA) for a fixed-plane navigator, shift otherwise; "
+                         "diaphragm = head-feet shift of a fixed navigator (ignores its contrast changes)")
+    ap.add_argument("--no_position_correction", action="store_true",
+                    help="fixed / diaphragm state: keep the part of the navigator state that "
+                         "follows the data slice position (old behaviour)")
     ap.add_argument("--n_pcs", type=int, default=3)
     ap.add_argument("--smooth", type=int, default=None,
                     help="Temporal smoothing in slots (default: 1 fixed, 3 shift)")
@@ -152,12 +288,114 @@ def main():
                     help="Also write resized volumes, axes (left-right, AP, head-feet), e.g. 32 64 64")
     ap.add_argument("--train_flip", nargs="*", type=int, default=[],
                     help="Axes (0,1,2) of the training volume to flip")
-    ap.add_argument("--prefix", default="im", help="Training file prefix (2 characters)")
+    ap.add_argument("--prefix", default="t_",
+                    help="Training file prefix, 2 characters (Nav_dataset loader: 't_')")
+    ap.add_argument("--pad", type=int, default=0,
+                    help="Zero-padding of the frame number (Nav_dataset loader: none -> t_0, t_1, ...)")
     args = ap.parse_args()
 
-    with open(args.slots) as f:
+    if args.root:
+        if args.mri_dir or args.slots:
+            ap.error("use either --root, or --mri_dir + --slots")
+        run_batch(args)
+    else:
+        if not (args.mri_dir and args.slots and args.out_dir and args.name):
+            ap.error("one series needs --mri_dir, --slots, --out_dir and --name (or use --root)")
+        reconstruct_series(args.mri_dir, args.slots, args.out_dir, args.name, args)
+
+
+def batch_jobs(args, ordered_dir):
+    """[(patient, series, dicom folder, slots csv, reason-to-skip or None)]."""
+    import fnmatch
+    jobs = []
+    log = os.path.join(ordered_dir, "batch_summary.csv")
+    if os.path.isfile(log):
+        with open(log) as f:
+            for r in csv.DictReader(f):
+                dicom = os.path.join(args.root, r["patient"], args.study_dir, r["series"])
+                slots = r.get("slots_csv") or os.path.join(ordered_dir, r["patient"], f"{r['series']}_slots.csv")
+                if not os.path.isfile(slots):       # results folder moved: look next to the log
+                    slots = os.path.join(ordered_dir, r["patient"], f"{r['series']}_slots.csv")
+                skip = None
+                if r["status"] != "ok":
+                    skip = f"ordering failed ({r['error']})"
+                elif r.get("mode") == "planes":
+                    skip = "planes layout (no navigator): nothing to reconstruct in 3D"
+                jobs.append((r["patient"], r["series"], dicom, slots, skip))
+        return jobs
+    # no log: every <ordered_dir>/<patient>/<series>_slots.csv whose series exists
+    for patient in sorted(os.listdir(ordered_dir)):
+        pdir = os.path.join(ordered_dir, patient)
+        if not os.path.isdir(pdir):
+            continue
+        for name in sorted(os.listdir(pdir)):
+            if not name.endswith("_slots.csv"):
+                continue
+            series = name[: -len("_slots.csv")]
+            if not fnmatch.fnmatch(series, args.series_pattern):
+                continue
+            jobs.append((patient, series, os.path.join(args.root, patient, args.study_dir, series),
+                         os.path.join(pdir, name), None))
+    return jobs
+
+
+def run_batch(args):
+    ordered_dir = args.ordered_dir or os.path.normpath(args.root) + "_ordered"
+    out_dir = args.out_dir or os.path.normpath(args.root) + "_4d"
+    if not os.path.isdir(ordered_dir):
+        raise SystemExit(f"No ordered CSVs at {ordered_dir} (run order_paired_slices.py --root first, "
+                         "or give --ordered_dir)")
+    jobs = batch_jobs(args, ordered_dir)
+    if not jobs:
+        raise SystemExit(f"No *_slots.csv found under {ordered_dir}")
+    print(f"{len(jobs)} series listed in {ordered_dir} -> {out_dir}")
+
+    log = []
+    for k, (patient, series, dicom, slots, skip) in enumerate(jobs, 1):
+        print(f"\n=== [{k}/{len(jobs)}] {patient} / {series}")
+        entry = {"patient": patient, "series": series, "status": "", "n_frames": 0,
+                 "output": "", "note": ""}
+        if skip is None and not os.path.isdir(dicom):
+            skip = f"DICOM folder not found: {dicom}"
+        if skip is None and not os.path.isfile(slots):
+            skip = f"slots CSV not found: {slots}"
+        if skip:
+            print(f"skipped: {skip}")
+            entry.update(status="skipped", note=skip)
+            log.append(entry)
+            continue
+        try:
+            n = reconstruct_series(dicom, slots, os.path.join(out_dir, patient), series, args)
+            entry.update(status="ok", n_frames=n, output=os.path.join(out_dir, patient, series))
+        except Exception as exc:               # keep going with the other series
+            print(f"FAILED: {type(exc).__name__}: {exc}")
+            traceback.print_exc(limit=2)
+            entry.update(status="failed", note=f"{type(exc).__name__}: {exc}")
+        log.append(entry)
+
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, "recon_summary.csv")
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(log[0]))
+        w.writeheader()
+        w.writerows(log)
+    counts = {s: sum(e["status"] == s for e in log) for s in ("ok", "skipped", "failed")}
+    print(f"\n{counts['ok']} reconstructed, {counts['skipped']} skipped, {counts['failed']} failed "
+          f"-> {path}")
+    for e in log:
+        if e["status"] != "ok":
+            print(f"  {e['status']}: {e['patient']}/{e['series']}: {e['note']}")
+
+
+def reconstruct_series(mri_dir, slots_csv, out_dir, name, args):
+    """Reconstruct one series; returns the number of frames written."""
+    with open(slots_csv) as f:
         rows = sorted(csv.DictReader(f), key=lambda r: int(r["slot_idx"]))
-    summary_path = args.slots.rsplit(".", 1)[0] + ".json"
+    if not rows:
+        raise ValueError(f"{slots_csv} is empty")
+    if "nav_file" not in rows[0] or "data_file" not in rows[0]:
+        raise ValueError(f"{slots_csv} has no nav_file/data_file columns: not a navigator series")
+    summary_path = slots_csv.rsplit(".", 1)[0] + ".json"
     summary = json.load(open(summary_path)) if os.path.exists(summary_path) else {}
     method = args.state if args.state != "auto" else \
         ("fixed" if summary.get("navigator_fixed") else "shift")
@@ -170,16 +408,18 @@ def main():
 
     navs, datas, data_recs = [], [], []
     for r in rows:
-        navs.append(read_dicom(os.path.join(args.mri_dir, r["nav_file"]))["img"])
-        rec = read_dicom(os.path.join(args.mri_dir, r["data_file"]))
+        navs.append(read_dicom(os.path.join(mri_dir, r["nav_file"]))["img"])
+        rec = read_dicom(os.path.join(mri_dir, r["data_file"]))
         datas.append(rec["img"])
         data_recs.append(rec)
     navs, datas = np.stack(navs), np.stack(datas)
 
     # ---- breathing state + checks ---------------------------------------------------
     state, info = compute_state(navs, positions, method, args.n_pcs, args.downsample,
-                                args.max_shift_px, args.min_std_px, smooth_k)
-    direction = breathing_direction(state[:, 0])
+                                args.max_shift_px, args.min_std_px, smooth_k,
+                                pixel_mm=float(data_recs[0]["pixel_spacing"][0]),
+                                correct_positions=not args.no_position_correction)
+    direction = breathing_direction(smooth(state[:, 0], 3))
     print(f"state: {info}")
     print(f"state check: lag-1 autocorrelation {lag1_autocorr(state[:, 0]):.2f} (want > 0.7), "
           f"dominant period {dominant_period(state[:, 0], slot_dt):.1f} s (breathing ~2.5-7 s)")
@@ -204,7 +444,45 @@ def main():
     col_of = {int(p): j for j, p in enumerate(pos_list)}
     print(f"voxel size (mm): {np.round(np.linalg.norm(affine[:3, :3], axis=0), 3).tolist()}")
 
-    seq_dir = os.path.join(args.out_dir, args.name)
+    seq_dir = os.path.join(out_dir, name)
+    if args.output == "sweeps":
+        import nibabel as nib
+        sweep_dir = os.path.join(seq_dir, "sweeps")
+        os.makedirs(sweep_dir, exist_ok=True)
+        sweeps = np.array([int(r["sweep"]) for r in rows])
+        vols = []
+        for sw in np.unique(sweeps):
+            slices = []
+            for p in spatial_order:
+                idx = np.where((sweeps == sw) & (positions == p))[0]
+                slices.append(datas[idx[0]] if len(idx) else np.zeros(datas.shape[1:], np.float32))
+            vol = np.stack([sl.T for sl in slices], axis=-1).astype(np.float32)
+            vols.append(vol)
+            nib.save(nib.Nifti1Image(vol, affine), os.path.join(sweep_dir, f"sweep_{sw:02d}.nii.gz"))
+        nib.save(nib.Nifti1Image(np.stack(vols, -1), affine), os.path.join(seq_dir, "sweeps_4d.nii.gz"))
+        print(f"done -> {sweep_dir}/ ({len(vols)} volumes, real slices only) and sweeps_4d.nii.gz")
+        return len(vols)
+    if args.output == "bins":
+        n_bins = args.n_bins + (args.n_bins % 2)             # even: half inhale, half exhale
+        bins, x, bdir = phase_bins(state[:, 0], n_bins, edges_mode=args.bin_edges)
+        os.makedirs(seq_dir, exist_ok=True)
+        cover = write_bins(seq_dir, datas, positions, bins, x, n_bins, spatial_order, affine, args.combine)
+        empty = int((cover == 0).sum())
+        print(f"phase bins: {n_bins} ({n_bins // 2} inhale + {n_bins // 2} exhale), every real slice used "
+              f"once | slices per bin and position: min {cover.min()}, median {int(np.median(cover))}, "
+              f"max {cover.max()}")
+        if empty:
+            print(f"WARNING: {empty} of {cover.size} bin/position cells have no real slice (left at 0); "
+                  f"use fewer bins (--n_bins) - see bins_coverage.csv")
+        with open(os.path.join(seq_dir, "bins_log.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["slot_idx", "position", "state", "direction", "bin", "data_file"])
+            for t in range(T):
+                w.writerow([rows[t]["slot_idx"], positions[t], f"{x[t]:.4f}",
+                            "inhale" if bdir[t] > 0 else "exhale", bins[t], rows[t]["data_file"]])
+        np.save(os.path.join(seq_dir, "breathing_state.npy"), state)
+        print(f"done -> {seq_dir}/bins/ and bins_4d.nii.gz")
+        return n_bins
     native_dir, train_dir = os.path.join(seq_dir, "native"), os.path.join(seq_dir, "train")
     if not args.no_native:
         os.makedirs(native_dir, exist_ok=True)
@@ -231,7 +509,8 @@ def main():
             sp = np.linalg.norm(affine[:3, :3], axis=0)[[2, 0, 1]] * \
                 np.array(vol.transpose(2, 0, 1).shape) / np.array(args.train_size)
             nib.save(nib.Nifti1Image(tv, np.diag([*sp, 1.0])),
-                     os.path.join(train_dir, f"{args.prefix}{t:04d}.nii.gz"))
+                     os.path.join(train_dir, f"{args.prefix}{t:0{args.pad}d}.nii.gz"
+                                  if args.pad else f"{args.prefix}{t}.nii.gz"))
         if t % 100 == 0:
             print(f"  frame {t}/{T}")
 
@@ -259,6 +538,7 @@ def main():
     except ImportError:
         pass
     print(f"done -> {seq_dir}")
+    return len(range(0, T, args.frame_step))
 
 
 if __name__ == "__main__":

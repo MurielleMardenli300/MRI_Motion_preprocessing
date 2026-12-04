@@ -10,6 +10,12 @@ B) "planes": a few FIXED planes imaged in alternation, without navigator
 python order_slices.py --mri_dir "/path/to/series" --out slots.csv            # auto-detect
 python order_slices.py --mri_dir "/path/to/series" --out slots.csv --mode planes
 
+Many patients at once (<root>/<patient>/study/bTFE_2Dnav*/):
+python order_slices.py --root "/path/to/main_folder" --out_dir "/path/to/ordered"
+    -> /path/to/ordered/<patient>/<series>_slots.csv (+ _images.csv, .json)
+       /path/to/ordered/batch_summary.csv  (one line per series: ok / error)
+    --study_dir study  --series_pattern "bTFE_2Dnav*"  are the defaults
+
 Layout A (navigator), worked out from the files themselves
   1. sweeps   : distinct AcquisitionTime values (start of each sweep)
   2. positions: distinct SliceLocation values, indexed in space (0..N-1)
@@ -39,7 +45,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fnmatch
 import json
+import os
+import traceback
 from collections import defaultdict
 
 import numpy as np
@@ -48,7 +57,10 @@ from utils import (
     acquisition_orders,
     block_downsample,
     dicom_time_to_s,
+    diaphragm_state,
+    far_position_ncc,
     fixed_navigator_state,
+    remove_position_effect,
     lag1_autocorr,
     read_folder,
     position_dependence,
@@ -133,9 +145,13 @@ def detect_roles(slots, triggers, factor: int):
     for trig in triggers:
         x = zflat(np.stack([slots[k][trig]["img"] for k in keys]), factor)
         same, cross = same_vs_cross_position_ncc(x, positions)
+        same2, far = far_position_ncc(x, positions)
         stats[trig] = {"position_dependence": position_dependence(x, positions),
-                       "ncc_same_position": same, "ncc_cross_position": cross}
-    nav = min(triggers, key=lambda t: stats[t]["position_dependence"])
+                       "ncc_same_position": same, "ncc_cross_position": cross,
+                       "ncc_far_position": far, "far_vs_same_drop": same2 - far}
+    # navigator = the group that changes least between distant positions (a fixed
+    # plane); PCA position dependence can be fooled by navigator contrast changes
+    nav = min(triggers, key=lambda t: stats[t]["far_vs_same_drop"])
     return nav, stats
 
 
@@ -145,7 +161,9 @@ def order_test(slots, nav_trigger, n_sweeps, n_pos, fixed: bool, factor: int):
     positions = np.array([k[1] for k in keys])
     navs = np.stack([slots[k][nav_trigger]["img"] for k in keys])
     if fixed:
-        state = fixed_navigator_state(navs, factor, 1)[0][:, 0]
+        # PCA state with each position's mean removed: otherwise a navigator whose
+        # contrast follows the data position makes "sequential" look smoothest
+        state = remove_position_effect(fixed_navigator_state(navs, factor, 1)[0][:, 0], positions)[0]
     else:
         state, _ = shift_navigator_state(navs, positions, factor, 24, 0.5)
     lookup = {k: state[i] for i, k in enumerate(keys)}
@@ -173,7 +191,8 @@ def run_navigator(records, args):
         s = stats[trig]
         print(f"trigger {trig:g} ms: position dependence {s['position_dependence']:.2f} "
               f"(0 = fixed plane, 1 = follows the sweep) | NCC same position "
-              f"{s['ncc_same_position']:.3f}, different positions {s['ncc_cross_position']:.3f}")
+              f"{s['ncc_same_position']:.3f}, different positions {s['ncc_cross_position']:.3f}, "
+              f"far apart {s['ncc_far_position']:.3f}")
     if args.nav_trigger is not None:
         nav = float(args.nav_trigger)
         print(f"navigator forced to trigger {nav:g} ms")
@@ -362,8 +381,14 @@ def run_planes(records, args):
 # =============================================================================
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mri_dir", required=True)
-    ap.add_argument("--out", default="slots.csv")
+    ap.add_argument("--mri_dir", default=None, help="One series folder")
+    ap.add_argument("--out", default="slots.csv", help="Output CSV for --mri_dir")
+    ap.add_argument("--root", default=None,
+                    help="Main folder: process every <root>/<patient>/<study_dir>/<series_pattern>")
+    ap.add_argument("--study_dir", default="study", help="Sub-folder of each patient holding the series")
+    ap.add_argument("--series_pattern", default="bTFE_2Dnav*", help="Series folder names to process")
+    ap.add_argument("--out_dir", default=None,
+                    help="With --root: where results go (default: <root>_ordered next to the main folder)")
     ap.add_argument("--mode", choices=["auto", "navigator", "planes"], default="auto")
     ap.add_argument("--nav_trigger", type=float, default=None,
                     help="navigator layout: force the navigator TriggerTime")
@@ -379,7 +404,69 @@ def main():
                     help="planes layout: largest head-feet motion searched (pixels)")
     args = ap.parse_args()
 
-    records = read_folder(args.mri_dir, with_pixels=True)
+    if bool(args.mri_dir) == bool(args.root):
+        ap.error("give either --mri_dir (one series) or --root (all patients)")
+    if args.mri_dir:
+        process_series(args.mri_dir, args.out, args)
+    else:
+        run_batch(args)
+
+
+def find_series(root, study_dir, pattern):
+    """[(patient, series folder)] for <root>/<patient>/<study_dir>/<pattern>."""
+    out = []
+    for patient in sorted(os.listdir(root)):
+        study = os.path.join(root, patient, study_dir)
+        if not os.path.isdir(study):
+            continue
+        for name in sorted(os.listdir(study)):
+            path = os.path.join(study, name)
+            if os.path.isdir(path) and fnmatch.fnmatch(name, pattern):
+                out.append((patient, path))
+    return out
+
+
+def run_batch(args):
+    series = find_series(args.root, args.study_dir, args.series_pattern)
+    if not series:
+        raise SystemExit(f"No {args.study_dir}/{args.series_pattern} folders under {args.root}")
+    out_dir = args.out_dir or os.path.normpath(args.root) + "_ordered"
+    patients = sorted({p for p, _ in series})
+    print(f"{len(series)} series in {len(patients)} patients -> {out_dir}")
+
+    log = []
+    for k, (patient, path) in enumerate(series, 1):
+        name = os.path.basename(os.path.normpath(path))
+        print(f"\n=== [{k}/{len(series)}] {patient} / {name}")
+        os.makedirs(os.path.join(out_dir, patient), exist_ok=True)
+        out_csv = os.path.join(out_dir, patient, f"{name}_slots.csv")
+        try:
+            n_slots, mode = process_series(path, out_csv, args)
+            log.append({"patient": patient, "series": name, "status": "ok", "mode": mode,
+                        "n_slots": n_slots, "slots_csv": out_csv, "error": ""})
+        except Exception as exc:                  # keep going with the other series
+            print(f"FAILED: {type(exc).__name__}: {exc}")
+            traceback.print_exc(limit=2)
+            log.append({"patient": patient, "series": name, "status": "failed", "mode": "",
+                        "n_slots": 0, "slots_csv": "", "error": f"{type(exc).__name__}: {exc}"})
+
+    summary_csv = os.path.join(out_dir, "batch_summary.csv")
+    with open(summary_csv, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(log[0]))
+        writer.writeheader()
+        writer.writerows(log)
+    n_ok = sum(r["status"] == "ok" for r in log)
+    print(f"\n{n_ok}/{len(log)} series ordered; summary -> {summary_csv}")
+    for r in log:
+        if r["status"] != "ok":
+            print(f"  failed: {r['patient']}/{r['series']}: {r['error']}")
+
+
+def process_series(mri_dir, out, args):
+    """Order one series folder; writes out (+ _images.csv, .json). Returns (n_slots, mode)."""
+    records = read_folder(mri_dir, with_pixels=True)
+    if not records:
+        raise ValueError(f"no DICOM images found in {mri_dir}")
     print(f"{len(records)} images read")
     mode = detect_mode(records) if args.mode == "auto" else args.mode
     print(f"mode: {mode}{' (auto-detected)' if args.mode == 'auto' else ''}")
@@ -389,11 +476,11 @@ def main():
     else:
         rows, summary, images = run_planes(records, args)
 
-    with open(args.out, "w", newline="") as f:
+    with open(out, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    base = args.out.rsplit(".", 1)[0]
+    base = out.rsplit(".", 1)[0]
     if images:
         with open(base + "_images.csv", "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=["chrono_idx", "time_s", "plane", "file",
@@ -403,7 +490,8 @@ def main():
     with open(base + ".json", "w") as f:
         json.dump(summary, f, indent=2)
     extra = f", {base}_images.csv" if images else ""
-    print(f"{len(rows)} slots -> {args.out}  (summary: {base}.json{extra})")
+    print(f"{len(rows)} slots -> {out}  (summary: {base}.json{extra})")
+    return len(rows), mode
 
 
 if __name__ == "__main__":

@@ -183,6 +183,43 @@ def diaphragm_state(navs: np.ndarray, positions: np.ndarray, factor: int = 2,
     return shift, pos_frac
 
 
+def remove_position_effect(state: np.ndarray, positions: np.ndarray):
+    """Subtract each data position's mean from the navigator state (per column).
+
+    The navigator is acquired right after a data slice; its contrast depends on
+    WHERE that data slice was (spin history), so a raw navigator state partly
+    follows the slice position instead of breathing. Each position's ~22 samples
+    fall at random breathing phases, so their mean carries no breathing: removing
+    it removes only the position artefact. Returns (corrected state, share of the
+    first column's variance that was explained by position)."""
+    x = np.array(state, dtype=np.float64)
+    one = x.ndim == 1
+    if one:
+        x = x[:, None]
+    fitted = np.zeros_like(x)
+    for p in np.unique(positions):
+        m = positions == p
+        fitted[m] = x[m].mean(0)
+    frac = float(np.var(fitted[:, 0]) / (np.var(x[:, 0]) + 1e-12))
+    out = x - fitted + x.mean(0)
+    return (out[:, 0] if one else out), frac
+
+
+def far_position_ncc(x: np.ndarray, positions: np.ndarray, n_pairs: int = 4000, seed: int = 0):
+    """Mean NCC between images at the SAME position and at positions FAR apart
+    (more than half the sweep). A fixed-plane navigator looks alike everywhere
+    (far ~ same); data slices go from heart to body wall (far << same). Unlike
+    PCA position dependence, this is not fooled by navigator contrast changes."""
+    rng = np.random.default_rng(seed)
+    d = x.shape[1]
+    span = positions.max() - positions.min()
+    i, j = rng.integers(0, len(x), 4 * n_pairs), rng.integers(0, len(x), 4 * n_pairs)
+    same = (positions[i] == positions[j]) & (i != j)
+    far = np.abs(positions[i] - positions[j]) > span / 2
+    ncc = np.einsum("nd,nd->n", x[i], x[j]) / d
+    return float(ncc[same].mean()), float(ncc[far].mean())
+
+
 def shift_navigator_state(navs: np.ndarray, positions: np.ndarray, factor: int,
                           max_shift_px: int, min_std_px: float):
     """Navigator NOT at a fixed plane: per-position head-feet shift vs that
